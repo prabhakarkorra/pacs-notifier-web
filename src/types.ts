@@ -60,6 +60,8 @@ export interface PacsCase {
   receivedAtTimestamp: number;
   lastUpdatedAtTimestamp: number;
   studyDate: string;
+  scanDate?: string;
+  patientAgeSex?: string;
   preliminaryDate: string;
   completedDate: string;
 }

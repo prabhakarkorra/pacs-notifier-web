@@ -262,15 +262,75 @@ async function saveRawVault(env, vaultObj) {
 }
 
 const DEFAULT_NOTIFY_STATUSES = [
+  "INCOMING",
   "UNASSIGNED",
-  "DRAFT",
   "PENDING",
-  "IN_PROGRESS",
+  "QUERY",
+  "PRELIMINARY",
   "COMPLETED",
   "REVIEWED",
   "CRITICAL",
   "REMOVED",
 ];
+
+const STATUS_LABELS = {
+  INCOMING: "Incoming",
+  UNASSIGNED: "Unassigned",
+  PENDING: "Pending",
+  QUERY: "Query",
+  PRELIMINARY: "Preliminary",
+  COMPLETED: "Completed",
+  REVIEWED: "Reviewed",
+  CRITICAL: "STAT",
+  REMOVED: "Removed",
+};
+
+const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function formatRadEzeDate(rawVal, tzOffsetMinutes = -330) {
+  const s = String(rawVal || "").trim();
+  if (!s) return "";
+
+  // Handle pure DICOM date YYYYMMDD
+  if (/^\d{8}$/.test(s)) {
+    const y = Number(s.slice(0, 4));
+    const m = Number(s.slice(4, 6)) - 1;
+    const d = Number(s.slice(6, 8));
+    if (m >= 0 && m < 12) return `${String(d).padStart(2, "0")} ${MONTHS_SHORT[m]} ${y}`;
+    return s;
+  }
+
+  // Handle pure YYYY-MM-DD
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const [y, m, d] = s.split("-").map(Number);
+    if (m >= 1 && m <= 12) return `${String(d).padStart(2, "0")} ${MONTHS_SHORT[m - 1]} ${y}`;
+    return s;
+  }
+
+  const ms = typeof rawVal === "number" ? rawVal : Date.parse(s);
+  if (!Number.isFinite(ms) || ms <= 0) return s;
+
+  // JS getTimezoneOffset() sign convention: -330 means UTC+05:30 => shift = -offset * 60_000
+  const offsetMin = Number.isFinite(Number(tzOffsetMinutes)) ? Number(tzOffsetMinutes) : -330;
+  const localDt = new Date(ms - offsetMin * 60000);
+  const dd = String(localDt.getUTCDate()).padStart(2, "0");
+  const mon = MONTHS_SHORT[localDt.getUTCMonth()];
+  const yyyy = localDt.getUTCFullYear();
+  let hh = localDt.getUTCHours();
+  const ampm = hh >= 12 ? "PM" : "AM";
+  hh = hh % 12 || 12;
+  const mm = String(localDt.getUTCMinutes()).padStart(2, "0");
+  return `${dd} ${mon} ${yyyy}, ${String(hh).padStart(2, "0")}:${mm} ${ampm}`;
+}
+
+function formatDurationShort(mins) {
+  const n = Math.round(Number(mins || 0));
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 60) return `${n}m`;
+  const h = Math.floor(n / 60);
+  const m = n % 60;
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
 
 async function resolveEffectiveNotifyConfig(env) {
   const v = await loadRawVault(env);
@@ -478,42 +538,158 @@ async function fetchFullWorklistNormalized(env, startDate, endDate, tzOffset) {
     const mod = typeof c.modality === "object" ? c.modality?.name || "DX" : String(c.modality || "DX");
     const center = safeNameFromField(c.diagnosticCenter) || "Diagnostic Center";
     const assignedDocs = [];
+    const radIdToName = {};
+    let resolvedReleasedDoc = "";
+    let radReportedIso = "";
+    let radDraftIso = "";
+    let fallbackVersionS3Key = "";
+
     if (Array.isArray(c.assignedRadiologists)) {
       c.assignedRadiologists.forEach((item) => {
-        const nm = typeof item === "string" ? radMap[item] || "" : item?.name || item?.Name || radMap[item?._id] || "";
-        if (nm && !/scantrix/i.test(nm) && !assignedDocs.includes(nm)) assignedDocs.push(nm);
+        if (typeof item === "string") {
+          const nm = (radMap[item] || "").trim();
+          if (nm && !/scantrix/i.test(nm)) {
+            radIdToName[item] = nm;
+            if (!assignedDocs.includes(nm)) assignedDocs.push(nm);
+          }
+          return;
+        }
+        if (!item || typeof item !== "object") return;
+
+        const rad = item.radiologistId;
+        const radId =
+          typeof rad === "string"
+            ? rad
+            : rad && typeof rad === "object"
+            ? String(rad._id || rad.id || "").trim()
+            : String(item._id || "").trim();
+
+        let nm = "";
+        if (rad && typeof rad === "object") {
+          nm = String(rad.Name || rad.name || rad.fullName || "").trim();
+        } else if (typeof rad === "string") {
+          nm = String(radMap[rad] || "").trim();
+        }
+        if (!nm) {
+          nm = String(item.radiologistName || item.name || item.Name || radMap[radId] || "").trim();
+        }
+        // Fallback: reportVersions[*].updatedBy.name when role == "RAD"
+        if (!nm && Array.isArray(item.reportVersions)) {
+          for (const ver of item.reportVersions) {
+            const ub = ver?.updatedBy;
+            if (ub && typeof ub === "object" && /^rad$/i.test(String(ub.role || ""))) {
+              const cand = String(ub.name || ub.Name || "").trim();
+              if (cand) {
+                nm = cand;
+                break;
+              }
+            }
+          }
+        }
+
+        if (nm && !/scantrix/i.test(nm)) {
+          if (radId) radIdToName[radId] = nm;
+          if (!assignedDocs.includes(nm)) assignedDocs.push(nm);
+          const repAt = item.studyReportedDatetime || "";
+          const isRelTrue = Boolean(item.isReleased?.status === true);
+          const curSt = String(item.currentStatus || "");
+          if (isRelTrue || repAt || (!resolvedReleasedDoc && /^final$/i.test(curSt))) {
+            resolvedReleasedDoc = nm;
+          }
+        }
+
+        if (!radReportedIso && item.studyReportedDatetime) {
+          radReportedIso = item.studyReportedDatetime;
+        }
+        if (!radDraftIso) {
+          radDraftIso =
+            item.studyDraftedDatetime ||
+            item.preliminaryDatetime ||
+            item.studyPreliminaryDatetime ||
+            item.draftDatetime ||
+            "";
+          if (!radDraftIso && Array.isArray(item.reportVersions)) {
+            const preVer = item.reportVersions.find((v) => /^prefinal$/i.test(String(v?.reportStatus || "")));
+            if (preVer?.updatedAt) radDraftIso = preVer.updatedAt;
+          }
+        }
+        if (!fallbackVersionS3Key && Array.isArray(item.reportVersions) && item.reportVersions.length > 0) {
+          for (let i = item.reportVersions.length - 1; i >= 0; i--) {
+            if (item.reportVersions[i]?.s3Key) {
+              fallbackVersionS3Key = item.reportVersions[i].s3Key;
+              break;
+            }
+          }
+        }
       });
     }
+
+    const relOfId = c.releasedVersion?.releasedOf;
+    if (relOfId) {
+      const matchedDoc = radIdToName[relOfId] || radMap[relOfId] || "";
+      if (matchedDoc && !/scantrix/i.test(matchedDoc)) {
+        resolvedReleasedDoc = matchedDoc.trim();
+        if (!assignedDocs.includes(resolvedReleasedDoc)) assignedDocs.push(resolvedReleasedDoc);
+      }
+    }
+
     const refDoc =
       safeNameFromField(c.referringPhysicianName) ||
       safeNameFromField(c.referringPhysician) ||
-      safeNameFromField(c.referralDoctor) ||
       safeNameFromField(c.prescribedBy) ||
+      safeNameFromField(c.referralDoctor) ||
       safeNameFromField(c.refDoctor) ||
       "";
     const releasedDoc =
+      resolvedReleasedDoc ||
       safeNameFromField(c.releasedVersion?.releasedBy) ||
       safeNameFromField(c.releasedVersion?.doctorName) ||
       "";
-    const reportS3Key = c.releasedVersion?.s3Key || c.releasedVersion?.pdfS3Key || "";
+    const reportS3Key = c.releasedVersion?.s3Key || c.releasedVersion?.pdfS3Key || fallbackVersionS3Key || "";
     const slices = Number(typeof c.imageCount === "object" ? 1 : c.imageCount || c.slices || c.instances || 1) || 1;
     const series = Number(typeof c.seriesCount === "object" ? c.seriesCount?.count : c.seriesCount || 1) || 1;
 
     const cInfoTs = c.cInfoUpdatedTimestamp ? Date.parse(c.cInfoUpdatedTimestamp) : 0;
     const createdTs = c.createdAt ? Date.parse(c.createdAt) : 0;
     const startTs = cInfoTs || createdTs || Date.now();
-    const completedIso = c.releasedVersion?.releasedAt || c.updatedAt || "";
+    const completedIso =
+      (c.releasedVersion?.status ? c.releasedVersion?.releasedAt : "") ||
+      radReportedIso ||
+      (["COMPLETED", "REVIEWED"].includes(status) ? c.updatedAt : "") ||
+      "";
     const completedTs = completedIso && ["COMPLETED", "REVIEWED"].includes(status) ? Date.parse(completedIso) : 0;
     const computedTat = completedTs > startTs ? (completedTs - startTs) / 60000 : Number(c.totalTatMinutes) || null;
 
-    const recvIso = c.studyUploadedTimestamp || c.lastImageReceivedTime || c.lastImageReceivedDatetime || c.createdAt || "";
+    const recvIso =
+      c.studyUploadedTimestamp ||
+      c.lastImageReceivedTime ||
+      c.lastImageReceivedDatetime ||
+      c.studyAcquiredDatetime ||
+      c.createdAt ||
+      "";
     const receivedMs = recvIso ? Date.parse(recvIso) || Date.now() : Date.now();
+
+    const scanDateFormatted = formatRadEzeDate(
+      c.studyAcquiredDatetime || c.studyDate || c.studyUploadedTimestamp || c.createdAt || "",
+      tzOffset
+    );
+    const preliminaryDateFormatted = radDraftIso
+      ? formatRadEzeDate(radDraftIso, tzOffset)
+      : status === "PRELIMINARY" && c.updatedAt
+      ? formatRadEzeDate(c.updatedAt, tzOffset)
+      : "";
+    const completedDateFormatted = completedIso ? formatRadEzeDate(completedIso, tzOffset) : "";
+
+    const rawAge = String(c.patientAge || c.age || "").trim();
+    const rawSex = String(c.patientSex || c.patientGender || c.gender || c.sex || "").trim();
+    const patientAgeSex = [rawAge, rawSex].filter(Boolean).join("/");
 
     return {
       studyInstanceUID: c.studyInstanceUID || c.studyUID || c._id,
       caseId: c._id,
       patientId: c.patientID || c.patientId || c._id,
       patientName: c.patientName || "Unknown Patient",
+      patientAgeSex,
       modality: mod.toUpperCase(),
       studyDescription: c.studyDescription || (Array.isArray(c.studyTags) && c.studyTags.join(", ")) || "DIAGNOSTIC STUDY",
       accessionNumber: c.accessionNumber || "",
@@ -521,7 +697,7 @@ async function fetchFullWorklistNormalized(env, startDate, endDate, tzOffset) {
       numberOfSeries: series,
       status,
       institutionName: center,
-      doctorName: assignedDocs[0] || releasedDoc || "",
+      doctorName: assignedDocs.join(", ") || releasedDoc || "",
       assignedDoctors: assignedDocs,
       releasedDoctorName: releasedDoc,
       referringDoctor: refDoc,
@@ -532,8 +708,9 @@ async function fetchFullWorklistNormalized(env, startDate, endDate, tzOffset) {
       receivedAtTimestamp: receivedMs,
       lastUpdatedAtTimestamp: c.updatedAt ? Date.parse(c.updatedAt) || receivedMs : receivedMs,
       studyDate: c.studyDate || "",
-      preliminaryDate: status === "PRELIMINARY" ? c.updatedAt || "" : "",
-      completedDate: ["COMPLETED", "REVIEWED"].includes(status) ? c.releasedVersion?.releasedAt || c.updatedAt || "" : "",
+      scanDate: scanDateFormatted,
+      preliminaryDate: preliminaryDateFormatted,
+      completedDate: completedDateFormatted,
     };
   });
 
@@ -596,36 +773,70 @@ async function dispatchTelegramAlert(env, eventType, pacsCase, oldStatus, auth, 
   }
   if (targetEntries.length === 0) return { ok: false, error: "No Telegram Chat ID or Channel ID configured" };
 
+  const tzOffset = env.TIMEZONE_OFFSET_MINUTES || "-330";
   const viewerUrl = pacsCase.isTest
     ? "https://prabhakarkorra.github.io/pacs-notifier-web/"
     : await generateViewerUrl(env, pacsCase.studyInstanceUID, pacsCase.caseId, pacsCase.patientName, auth);
   const isDone = ["COMPLETED", "REVIEWED"].includes(pacsCase.status);
+  const htmlReportUrl =
+    !pacsCase.isTest && isDone && pacsCase.reportS3Key
+      ? `https://debp8y81bsymj.cloudfront.net/${pacsCase.reportS3Key}`
+      : null;
   const pdfUrl =
     !pacsCase.isTest && isDone && pacsCase.reportS3Key
-      ? await generateReportPdfUrl(env, pacsCase.reportS3Key, `${pacsCase.patientName}_${pacsCase.patientId}`, env.TIMEZONE_OFFSET_MINUTES || "-330", auth)
+      ? await generateReportPdfUrl(env, pacsCase.reportS3Key, `${pacsCase.patientName}_${pacsCase.patientId}`, tzOffset, auth)
       : null;
 
-  const badge = pacsCase.isUrgent || pacsCase.status === "CRITICAL" ? "🚨 <b>STAT / URGENT</b>\n" : "";
+  const newStatusLabel = STATUS_LABELS[pacsCase.status] || pacsCase.status;
+  const oldStatusLabel = oldStatus ? STATUS_LABELS[oldStatus] || oldStatus : "";
   const heading = pacsCase.isTest
     ? "✅ <b>RAD-EZE PACS TEST ALERT (TELEGRAM LIVE)</b>"
+    : pacsCase.isUrgent || pacsCase.status === "CRITICAL"
+    ? eventType === "NEW"
+      ? `🚨 <b>[STAT / URGENT] NEW CASE</b>`
+      : `🚨 <b>[STAT / URGENT] STATUS UPDATE</b>`
     : eventType === "NEW"
-    ? `🆕 <b>NEW PACS STUDY (${sanitizeHtml(pacsCase.status)})</b>`
-    : `🔄 <b>STATUS UPDATE: ${sanitizeHtml(oldStatus)} ➔ ${sanitizeHtml(pacsCase.status)}</b>`;
+    ? `📥 <b>NEW PACS STUDY</b>`
+    : isDone
+    ? `✅ <b>CASE COMPLETED</b>`
+    : `🔄 <b>STATUS UPDATE</b>`;
+
+  const resolvedDoctor = (pacsCase.doctorName || pacsCase.releasedDoctorName || "").trim();
+  const resolvedScanDate =
+    pacsCase.scanDate ||
+    formatRadEzeDate(pacsCase.studyDate || pacsCase.receivedAtTimestamp || Date.now(), tzOffset);
+  const tatText = formatDurationShort(pacsCase.totalTatMinutes);
+  const ageSexSuffix = pacsCase.patientAgeSex ? ` (${sanitizeHtml(pacsCase.patientAgeSex)})` : "";
+  const accSuffix = pacsCase.accessionNumber ? ` • Acc: <code>${sanitizeHtml(pacsCase.accessionNumber)}</code>` : "";
 
   const lines = [
-    badge + heading,
-    `👤 <b>Patient:</b> ${sanitizeHtml(pacsCase.patientName)} (<code>${sanitizeHtml(pacsCase.patientId)}</code>)`,
-    `🔬 <b>Modality:</b> ${sanitizeHtml(pacsCase.modality)} • ${pacsCase.numberOfSeries || 1} Ser / ${pacsCase.numberOfInstances || 1} Img`,
+    pacsCase.institutionName ? `🏥 <b>${sanitizeHtml(pacsCase.institutionName)}</b>` : "",
+    `${heading} • <b>${sanitizeHtml(pacsCase.modality)}</b> (${pacsCase.numberOfSeries || 1} Ser / ${pacsCase.numberOfInstances || 1} Img)`,
+    "",
+    `👤 <b>Patient:</b> ${sanitizeHtml(pacsCase.patientName)}${ageSexSuffix}`,
+    `🆔 <b>ID:</b> <code>${sanitizeHtml(pacsCase.patientId)}</code>${accSuffix}`,
     `📋 <b>Study:</b> ${sanitizeHtml(pacsCase.studyDescription)}`,
-    `🏥 <b>Center:</b> ${sanitizeHtml(pacsCase.institutionName)}`,
-    pacsCase.doctorName ? `🩺 <b>Doctor:</b> ${sanitizeHtml(pacsCase.doctorName)}` : "",
+    resolvedDoctor ? `👨‍⚕️ <b>Doctor:</b> ${sanitizeHtml(resolvedDoctor)}` : "",
+    pacsCase.referringDoctor ? `🩺 <b>Ref. Doctor:</b> ${sanitizeHtml(pacsCase.referringDoctor)}` : "",
+    eventType === "STATUS" && oldStatusLabel
+      ? `⚡ <b>Status:</b> ${sanitizeHtml(oldStatusLabel)} ➔ <b>${sanitizeHtml(newStatusLabel)}</b>`
+      : `⚡ <b>Status:</b> <b>${sanitizeHtml(newStatusLabel)}</b>`,
+    resolvedScanDate ? `📅 <b>Scan Date:</b> ${sanitizeHtml(resolvedScanDate)}` : "",
+    pacsCase.status === "PRELIMINARY" && pacsCase.preliminaryDate
+      ? `📝 <b>Drafted:</b> ${sanitizeHtml(pacsCase.preliminaryDate)}`
+      : "",
+    isDone && pacsCase.completedDate
+      ? `🏁 <b>Completed:</b> ${sanitizeHtml(pacsCase.completedDate)}${tatText ? ` (TAT: ${tatText})` : ""}`
+      : "",
     "",
     `🔗 <a href="${viewerUrl}">${pacsCase.isTest ? "Open RadEze PACS Web App" : "Click to View Study (DICOM Viewer)"}</a>`,
-    pdfUrl ? `📄 <a href="${pdfUrl}">Click to Report / Download PDF</a>` : "",
-  ].filter(Boolean);
+    htmlReportUrl ? `📄 <a href="${htmlReportUrl}">Click to View Clinical Report</a>` : "",
+    pdfUrl ? `⬇️ <a href="${pdfUrl}">Click to Download Report PDF</a>` : "",
+  ].filter((x) => x !== null && x !== undefined && x !== false);
 
-  const buttons = [[{ text: pacsCase.isTest ? "🌐 Open Web App" : "🔬 Click to View", url: viewerUrl }]];
-  if (pdfUrl) buttons[0].push({ text: "📄 Click to Report", url: pdfUrl });
+  const buttons = [[{ text: pacsCase.isTest ? "🌐 Open Web App" : "🔬 Viewer", url: viewerUrl }]];
+  if (htmlReportUrl) buttons[0].push({ text: "📄 Report", url: htmlReportUrl });
+  if (pdfUrl) buttons[0].push({ text: "⬇️ PDF", url: pdfUrl });
 
   let okCount = 0;
   let lastError = "";
@@ -671,13 +882,36 @@ async function dispatchWhatsAppAlert(env, eventType, pacsCase, oldStatus, cfgOve
     return { ok: false, error: "No WhatsApp recipients configured" };
   }
 
-  const text =
-    `${pacsCase.isUrgent ? "🚨 STAT " : ""}${
-      pacsCase.isTest ? "✅ RAD-EZE PACS TEST ALERT" : eventType === "NEW" ? "🆕 NEW STUDY" : `🔄 ${oldStatus} -> ${pacsCase.status}`
-    }\n` +
-    `Patient: ${pacsCase.patientName} (${pacsCase.patientId})\n` +
-    `Modality: ${pacsCase.modality} | ${pacsCase.studyDescription}\n` +
-    `Center: ${pacsCase.institutionName}`;
+  const tzOffset = env.TIMEZONE_OFFSET_MINUTES || "-330";
+  const newStatusLabel = STATUS_LABELS[pacsCase.status] || pacsCase.status;
+  const oldStatusLabel = oldStatus ? STATUS_LABELS[oldStatus] || oldStatus : "";
+  const resolvedDoctor = (pacsCase.doctorName || pacsCase.releasedDoctorName || "").trim();
+  const resolvedScanDate =
+    pacsCase.scanDate ||
+    formatRadEzeDate(pacsCase.studyDate || pacsCase.receivedAtTimestamp || Date.now(), tzOffset);
+  const isDone = ["COMPLETED", "REVIEWED"].includes(pacsCase.status);
+  const tatText = formatDurationShort(pacsCase.totalTatMinutes);
+
+  const text = [
+    pacsCase.institutionName ? `🏥 *${pacsCase.institutionName}*` : "",
+    `${pacsCase.isUrgent || pacsCase.status === "CRITICAL" ? "🚨 *[STAT] " : "*"}${
+      pacsCase.isTest ? "✅ RAD-EZE PACS TEST ALERT" : eventType === "NEW" ? "📥 NEW STUDY" : isDone ? "✅ CASE COMPLETED" : "🔄 STATUS UPDATE"
+    }* - *${pacsCase.modality}* (${pacsCase.numberOfInstances || 1} slices)`,
+    "",
+    `👤 *Patient:* ${pacsCase.patientName} (\`${pacsCase.patientId}\`)`,
+    `📋 *Study:* ${pacsCase.studyDescription}`,
+    resolvedDoctor ? `👨‍⚕️ *Doctor:* ${resolvedDoctor}` : "",
+    pacsCase.referringDoctor ? `🩺 *Ref. Doctor:* ${pacsCase.referringDoctor}` : "",
+    eventType === "STATUS" && oldStatusLabel
+      ? `⚡ *Status:* ${oldStatusLabel} ➔ *${newStatusLabel}*`
+      : `⚡ *Status:* *${newStatusLabel}*`,
+    resolvedScanDate ? `📅 *Scan Date:* ${resolvedScanDate}` : "",
+    isDone && pacsCase.completedDate
+      ? `🏁 *Completed:* ${pacsCase.completedDate}${tatText ? ` (TAT: ${tatText})` : ""}`
+      : "",
+  ]
+    .filter((x) => x !== null && x !== undefined && x !== false)
+    .join("\n");
 
   const headers = { "Content-Type": "application/json" };
   if (cfg.waApiToken) {
@@ -704,11 +938,12 @@ async function dispatchWhatsAppAlert(env, eventType, pacsCase, oldStatus, cfgOve
     : { ok: false, error: lastError || "WhatsApp API delivery failed" };
 }
 
-function getDateWindowStrings(daysBack = 1) {
-  const now = new Date();
-  const end = now.toISOString().slice(0, 10);
-  const startDt = new Date(now.getTime() - daysBack * 86400000);
-  return { startDate: startDt.toISOString().slice(0, 10), endDate: end };
+function getDateWindowStrings(daysBack = 1, tzOffsetMinutes = -330) {
+  const offsetMin = Number.isFinite(Number(tzOffsetMinutes)) ? Number(tzOffsetMinutes) : -330;
+  const nowLocalMs = Date.now() - offsetMin * 60000;
+  const end = new Date(nowLocalMs).toISOString().slice(0, 10);
+  const start = new Date(nowLocalMs - daysBack * 86400000).toISOString().slice(0, 10);
+  return { startDate: start, endDate: end };
 }
 
 export default {
@@ -718,8 +953,9 @@ export default {
       (async () => {
         const cfg = await resolveEffectiveNotifyConfig(env);
         if (!cfg.cronNotifyEnabled || !cfg.radezeEmail || !cfg.radezePassword) return;
-        const { startDate, endDate } = getDateWindowStrings(Number(env.DEFAULT_SYNC_DAYS || 1));
-        const { cases, user } = await fetchFullWorklistNormalized(env, startDate, endDate, env.TIMEZONE_OFFSET_MINUTES || "-330");
+        const tzOffset = env.TIMEZONE_OFFSET_MINUTES || "-330";
+        const { startDate, endDate } = getDateWindowStrings(Number(env.DEFAULT_SYNC_DAYS || 1), tzOffset);
+        const { cases, user } = await fetchFullWorklistNormalized(env, startDate, endDate, tzOffset);
 
         const prevRaw = env.PACS_KV ? await env.PACS_KV.get(KV_SNAPSHOT_KEY) : null;
         const prevMap = prevRaw ? JSON.parse(prevRaw) : null;
@@ -729,7 +965,8 @@ export default {
           nextMap[c.studyInstanceUID] = c.status;
           if (!prevMap) continue; // Baseline sync without flooding old cases
           const oldStatus = prevMap[c.studyInstanceUID];
-          const allowedStatus = cfg.notifyStatuses.includes(c.status);
+          const allowedStatus =
+            cfg.notifyStatuses.includes(c.status) || (c.isUrgent && cfg.notifyStatuses.includes("CRITICAL"));
           if (!oldStatus && allowedStatus) {
             await dispatchTelegramAlert(env, "NEW", c, null, user, cfg);
             await dispatchWhatsAppAlert(env, "NEW", c, null, cfg);
@@ -880,17 +1117,33 @@ export default {
           const botToken = (cfg.tgBotToken || "").trim().replace(/^bot/i, "");
           const target = String(body.telegramChatId || cfg.tgChatId || cfg.tgChannelId || "").trim();
           if (botToken && target) {
+            const resolvedDoc = (pacsCase.doctorName || pacsCase.releasedDoctorName || "").trim();
+            const resolvedScanDate =
+              pacsCase.scanDate ||
+              formatRadEzeDate(
+                pacsCase.studyDate || pacsCase.receivedAtTimestamp || Date.now(),
+                env.TIMEZONE_OFFSET_MINUTES || "-330"
+              );
+            const htmlReportUrl =
+              includeReport && pacsCase.reportS3Key
+                ? `https://debp8y81bsymj.cloudfront.net/${pacsCase.reportS3Key}`
+                : null;
             const msg = [
-              "<b>SCANTRIX TEAM</b>",
+              pacsCase.institutionName ? `🏥 <b>${sanitizeHtml(pacsCase.institutionName)}</b>` : "<b>SCANTRIX TEAM</b>",
               `👤 <b>Patient:</b> ${sanitizeHtml(pacsCase.patientName)} (<code>${sanitizeHtml(pacsCase.patientId)}</code>)`,
               `🔬 <b>Modality:</b> ${sanitizeHtml(pacsCase.modality)} • ${sanitizeHtml(pacsCase.studyDescription)}`,
+              resolvedDoc ? `👨‍⚕️ <b>Doctor:</b> ${sanitizeHtml(resolvedDoc)}` : "",
+              pacsCase.referringDoctor ? `🩺 <b>Ref. Doctor:</b> ${sanitizeHtml(pacsCase.referringDoctor)}` : "",
+              resolvedScanDate ? `📅 <b>Scan Date:</b> ${sanitizeHtml(resolvedScanDate)}` : "",
               viewerUrl ? `🔗 <a href="${viewerUrl}">Click to View Study (DICOM Viewer)</a>` : "",
-              pdfUrl ? `📄 <a href="${pdfUrl}">Click to Report / Download PDF</a>` : "",
+              htmlReportUrl ? `📄 <a href="${htmlReportUrl}">Click to View Clinical Report</a>` : "",
+              pdfUrl ? `⬇️ <a href="${pdfUrl}">Click to Download Report PDF</a>` : "",
               `⏳ <b>Validity:</b> ${sanitizeHtml(body.validity || "24 Hours")}`,
             ].filter(Boolean).join("\n");
             const row = [];
-            if (viewerUrl) row.push({ text: "🔬 Click to View", url: viewerUrl });
-            if (pdfUrl) row.push({ text: "📄 Click to Report", url: pdfUrl });
+            if (viewerUrl) row.push({ text: "🔬 Viewer", url: viewerUrl });
+            if (htmlReportUrl) row.push({ text: "📄 Report", url: htmlReportUrl });
+            if (pdfUrl) row.push({ text: "⬇️ PDF", url: pdfUrl });
             const payload = {
               chat_id: target,
               text: msg,
@@ -1007,9 +1260,14 @@ export default {
           caseId: "TEST-001",
           patientName: "SCANTRIX TEST STUDY",
           patientId: "TEST-001",
+          patientAgeSex: "45Y/M",
+          accessionNumber: "ACC-2026-001",
           modality: "CT",
           studyDescription: "Test Alert — RadEze PACS Cloud Notifier",
           institutionName: "RadEze Web Cloud (24/7 Worker)",
+          doctorName: "Dr. Sample Radiologist",
+          referringDoctor: "Dr. Ref Physician",
+          scanDate: formatRadEzeDate(Date.now(), env.TIMEZONE_OFFSET_MINUTES || "-330"),
           status: "UNASSIGNED",
           numberOfSeries: 2,
           numberOfInstances: 120,
