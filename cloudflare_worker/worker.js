@@ -535,7 +535,22 @@ async function fetchFullWorklistNormalized(env, startDate, endDate, tzOffset) {
     const baseSt = normalizeStatus(c.caseStatus || c.status || c.reportStatus || "Incoming");
     const status = hasOpenQuery && !["COMPLETED", "REVIEWED", "REMOVED"].includes(baseSt) ? "QUERY" : baseSt;
 
-    const mod = typeof c.modality === "object" ? c.modality?.name || "DX" : String(c.modality || "DX");
+    let rawMod = "";
+    if (Array.isArray(c.modality)) {
+      rawMod = c.modality.map((m) => safeNameFromField(m)).filter(Boolean).join("/");
+    } else if (c.modality && typeof c.modality === "object") {
+      rawMod = c.modality.name || c.modality.Name || c.modality.code || safeNameFromField(c.modality);
+    } else if (c.modality) {
+      rawMod = String(c.modality);
+    }
+    if (!rawMod.trim()) {
+      rawMod =
+        safeNameFromField(c.modalityName) ||
+        (Array.isArray(c.modalitiesInStudy) ? c.modalitiesInStudy.join("/") : safeNameFromField(c.modalitiesInStudy)) ||
+        (Array.isArray(c.modalities) ? c.modalities.map((m) => safeNameFromField(m)).filter(Boolean).join("/") : "") ||
+        "DX";
+    }
+    const mod = rawMod.trim().toUpperCase() || "DX";
     const center = safeNameFromField(c.diagnosticCenter) || "Diagnostic Center";
     const assignedDocs = [];
     const radIdToName = {};
@@ -809,12 +824,14 @@ async function dispatchTelegramAlert(env, eventType, pacsCase, oldStatus, auth, 
   const ageSexSuffix = pacsCase.patientAgeSex ? ` (${sanitizeHtml(pacsCase.patientAgeSex)})` : "";
   const accSuffix = pacsCase.accessionNumber ? ` • Acc: <code>${sanitizeHtml(pacsCase.accessionNumber)}</code>` : "";
 
+  const modalityText = sanitizeHtml((pacsCase.modality || "DX").trim() || "DX");
   const lines = [
     pacsCase.institutionName ? `🏥 <b>${sanitizeHtml(pacsCase.institutionName)}</b>` : "",
-    `${heading} • <b>${sanitizeHtml(pacsCase.modality)}</b> (${pacsCase.numberOfSeries || 1} Ser / ${pacsCase.numberOfInstances || 1} Img)`,
+    `${heading} • <b>${modalityText}</b>`,
     "",
     `👤 <b>Patient:</b> ${sanitizeHtml(pacsCase.patientName)}${ageSexSuffix}`,
     `🆔 <b>ID:</b> <code>${sanitizeHtml(pacsCase.patientId)}</code>${accSuffix}`,
+    `🔬 <b>Modality:</b> <b>${modalityText}</b> (${pacsCase.numberOfSeries || 1} Ser / ${pacsCase.numberOfInstances || 1} Img)`,
     `📋 <b>Study:</b> ${sanitizeHtml(pacsCase.studyDescription)}`,
     resolvedDoctor ? `👨‍⚕️ <b>Doctor:</b> ${sanitizeHtml(resolvedDoctor)}` : "",
     pacsCase.referringDoctor ? `🩺 <b>Ref. Doctor:</b> ${sanitizeHtml(pacsCase.referringDoctor)}` : "",
@@ -892,13 +909,15 @@ async function dispatchWhatsAppAlert(env, eventType, pacsCase, oldStatus, cfgOve
   const isDone = ["COMPLETED", "REVIEWED"].includes(pacsCase.status);
   const tatText = formatDurationShort(pacsCase.totalTatMinutes);
 
+  const modalityText = (pacsCase.modality || "DX").trim() || "DX";
   const text = [
     pacsCase.institutionName ? `🏥 *${pacsCase.institutionName}*` : "",
     `${pacsCase.isUrgent || pacsCase.status === "CRITICAL" ? "🚨 *[STAT] " : "*"}${
       pacsCase.isTest ? "✅ RAD-EZE PACS TEST ALERT" : eventType === "NEW" ? "📥 NEW STUDY" : isDone ? "✅ CASE COMPLETED" : "🔄 STATUS UPDATE"
-    }* - *${pacsCase.modality}* (${pacsCase.numberOfInstances || 1} slices)`,
+    }* - *${modalityText}*`,
     "",
     `👤 *Patient:* ${pacsCase.patientName} (\`${pacsCase.patientId}\`)`,
+    `🔬 *Modality:* *${modalityText}* (${pacsCase.numberOfSeries || 1} Ser / ${pacsCase.numberOfInstances || 1} Img)`,
     `📋 *Study:* ${pacsCase.studyDescription}`,
     resolvedDoctor ? `👨‍⚕️ *Doctor:* ${resolvedDoctor}` : "",
     pacsCase.referringDoctor ? `🩺 *Ref. Doctor:* ${pacsCase.referringDoctor}` : "",
