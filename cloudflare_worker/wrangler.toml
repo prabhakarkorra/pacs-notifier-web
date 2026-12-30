@@ -9,7 +9,7 @@ crons = ["* * * * *"]
 # replace the id below with your KV Namespace ID before running `wrangler deploy`.
 [[kv_namespaces]]
 binding = "PACS_KV"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "3d852d5a1d4b477096c5a07452fea184"
 
 [vars]
 RADEZE_SERVER_URL = "https://radeze.com"

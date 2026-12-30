@@ -20,7 +20,7 @@ export const DEFAULT_DASHBOARD_CARDS: DashboardCardConfig[] = [
 ];
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  workerUrl: "",
+  workerUrl: "https://pacs-notifier-worker.prabhakar-korra.workers.dev",
   pollingSeconds: 10,
   soundEnabled: true,
   browserNotifEnabled: true,
