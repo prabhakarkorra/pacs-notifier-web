@@ -226,7 +226,7 @@ export const App: React.FC = () => {
         {tab === "SETTINGS" && (
           <SettingsView
             settings={settings}
-            userEmail={session.email}
+            session={session}
             onSaveSettings={updateSettings}
             onSignOut={() => {
               saveSession(null, false);

@@ -14,6 +14,7 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24h rolling browser session token
 const KV_TOKEN_KEY = "radeze_jwt_cache_v1";
 const KV_SNAPSHOT_KEY = "pacs_last_snapshot_v1";
 const KV_SETTINGS_KEY = "pacs_server_prefs_v1";
+const KV_VAULT_KEY = "pacs_encrypted_vault_v1";
 const FETCH_TIMEOUT_MS = 8500;
 
 function securityHeaders(origin, env) {
@@ -178,6 +179,177 @@ async function performRadezeLogin(env, email, password) {
   return cached;
 }
 
+// --- AES-256-GCM Server Vault & Write-Only Secret Masking ---
+
+async function deriveVaultAesKey(secret) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`vault:${secret}`));
+  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function encryptVaultJson(obj, secret) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveVaultAesKey(secret);
+  const plain = new TextEncoder().encode(JSON.stringify(obj));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain);
+  return JSON.stringify({ v: 1, iv: toBase64Url(iv), ct: toBase64Url(new Uint8Array(ct)) });
+}
+
+async function decryptVaultJson(raw, secret) {
+  if (!raw || !secret) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed?.iv || !parsed?.ct) return null;
+    const key = await deriveVaultAesKey(secret);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: fromBase64Url(parsed.iv) },
+      key,
+      fromBase64Url(parsed.ct)
+    );
+    return JSON.parse(new TextDecoder().decode(plainBuf));
+  } catch {
+    return null;
+  }
+}
+
+function maskSecret(val) {
+  const s = String(val || "").trim();
+  if (!s) return "";
+  if (s.length <= 8) return `••••${s.slice(-2)}`;
+  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+}
+
+function isPublicHttpsWebhookUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "https:") return false;
+    const host = u.hostname.toLowerCase();
+    if (!host || !host.includes(".")) return false;
+    if (
+      host === "localhost" ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      host === "[::1]" ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^0\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function loadRawVault(env) {
+  if (!env.PACS_KV || !env.WORKER_SESSION_SECRET) return {};
+  const raw = await env.PACS_KV.get(KV_VAULT_KEY);
+  const decrypted = await decryptVaultJson(raw, env.WORKER_SESSION_SECRET);
+  return decrypted && typeof decrypted === "object" ? decrypted : {};
+}
+
+async function saveRawVault(env, vaultObj) {
+  if (!env.PACS_KV || !env.WORKER_SESSION_SECRET) {
+    throw new Error("KV storage or WORKER_SESSION_SECRET not bound");
+  }
+  const encrypted = await encryptVaultJson(vaultObj, env.WORKER_SESSION_SECRET);
+  await env.PACS_KV.put(KV_VAULT_KEY, encrypted);
+}
+
+const DEFAULT_NOTIFY_STATUSES = [
+  "UNASSIGNED",
+  "DRAFT",
+  "PENDING",
+  "IN_PROGRESS",
+  "COMPLETED",
+  "REVIEWED",
+  "CRITICAL",
+  "REMOVED",
+];
+
+async function resolveEffectiveNotifyConfig(env) {
+  const v = await loadRawVault(env);
+  const envTgToken = (env.TG_BOT_TOKEN || "").trim().replace(/^bot/i, "");
+  const envWaToken = (env.WA_API_TOKEN || "").trim();
+  const envWaUrl = (env.WA_API_URL || "").trim();
+  const envRadezePass = env.RADEZE_PASSWORD || "";
+
+  const tgBotToken = (v.tgBotToken || envTgToken).trim().replace(/^bot/i, "");
+  const waApiToken = (v.waApiToken || envWaToken).trim();
+  const waApiUrl = (v.waApiUrl !== undefined ? v.waApiUrl : envWaUrl).trim();
+  const radezeEmail = (v.radezeEmail !== undefined ? v.radezeEmail : (env.RADEZE_EMAIL || "")).trim();
+  const radezePassword = v.radezePassword || envRadezePass;
+
+  const tgChannelId = (v.tgChannelId !== undefined ? v.tgChannelId : (env.TG_CHANNEL_ID || "")).trim();
+  const tgChatId = (v.tgChatId !== undefined ? v.tgChatId : (env.TG_CHAT_ID || "")).trim();
+  const tgThreadId = (v.tgThreadId !== undefined ? v.tgThreadId : (env.TG_THREAD_ID || "")).trim();
+  const waRecipients = (v.waRecipients !== undefined ? v.waRecipients : (env.WA_RECIPIENTS || "")).trim();
+
+  return {
+    cronNotifyEnabled: v.cronNotifyEnabled !== undefined ? Boolean(v.cronNotifyEnabled) : true,
+    radezeEmail,
+    radezePassword,
+    radezeCredSource: v.radezePassword ? "Encrypted Vault" : envRadezePass ? "Cloudflare Secret" : "Not Set",
+    tgEnabled: v.tgEnabled !== undefined ? Boolean(v.tgEnabled) : Boolean(tgBotToken && (tgChatId || tgChannelId)),
+    tgChannelEnabled: v.tgChannelEnabled !== undefined ? Boolean(v.tgChannelEnabled) : Boolean(tgChannelId),
+    tgBotToken,
+    tgBotTokenSource: v.tgBotToken ? "Encrypted Vault" : envTgToken ? "Cloudflare Secret" : "Not Set",
+    tgChatId,
+    tgThreadId,
+    tgChannelId,
+    waEnabled: v.waEnabled !== undefined ? Boolean(v.waEnabled) : Boolean(waApiUrl && waRecipients),
+    waApiUrl,
+    waApiToken,
+    waApiTokenSource: v.waApiToken ? "Encrypted Vault" : envWaToken ? "Cloudflare Secret" : "Not Set",
+    waRecipients,
+    notifyStatuses:
+      Array.isArray(v.notifyStatuses) && v.notifyStatuses.length > 0 ? v.notifyStatuses : DEFAULT_NOTIFY_STATUSES,
+  };
+}
+
+function buildPublicServerConfig(cfg, isAdmin, localPrefs = {}) {
+  if (!isAdmin) {
+    return {
+      isAdmin: false,
+      cronNotifyEnabled: cfg.cronNotifyEnabled,
+      tgEnabled: cfg.tgEnabled,
+      waEnabled: cfg.waEnabled,
+      notifyStatuses: cfg.notifyStatuses,
+      prefs: localPrefs,
+    };
+  }
+  return {
+    isAdmin: true,
+    cronNotifyEnabled: cfg.cronNotifyEnabled,
+    radezeAutoLoginSet: Boolean(cfg.radezeEmail && cfg.radezePassword),
+    radezeEmail: cfg.radezeEmail,
+    radezePasswordSet: Boolean(cfg.radezePassword),
+    radezePasswordMask: maskSecret(cfg.radezePassword),
+    radezeCredSource: cfg.radezeCredSource,
+    tgEnabled: cfg.tgEnabled,
+    tgChannelEnabled: cfg.tgChannelEnabled,
+    tgBotTokenSet: Boolean(cfg.tgBotToken),
+    tgBotTokenMask: maskSecret(cfg.tgBotToken),
+    tgBotTokenSource: cfg.tgBotTokenSource,
+    tgChatId: cfg.tgChatId,
+    tgThreadId: cfg.tgThreadId,
+    tgChannelId: cfg.tgChannelId,
+    waEnabled: cfg.waEnabled,
+    waApiUrl: cfg.waApiUrl,
+    waApiTokenSet: Boolean(cfg.waApiToken),
+    waApiTokenMask: maskSecret(cfg.waApiToken),
+    waApiTokenSource: cfg.waApiTokenSource,
+    waRecipients: cfg.waRecipients,
+    notifyStatuses: cfg.notifyStatuses,
+    prefs: localPrefs,
+  };
+}
+
 async function getValidRadezeAuth(env, forceRefresh = false) {
   if (!forceRefresh && env.PACS_KV) {
     const raw = await env.PACS_KV.get(KV_TOKEN_KEY);
@@ -191,8 +363,9 @@ async function getValidRadezeAuth(env, forceRefresh = false) {
     }
   }
 
-  if (env.RADEZE_EMAIL && env.RADEZE_PASSWORD) {
-    return await performRadezeLogin(env, env.RADEZE_EMAIL, env.RADEZE_PASSWORD);
+  const cfg = await resolveEffectiveNotifyConfig(env);
+  if (cfg.radezeEmail && cfg.radezePassword) {
+    return await performRadezeLogin(env, cfg.radezeEmail, cfg.radezePassword);
   }
   throw new Error("Session expired and automatic RadEze Secrets are not configured");
 }
@@ -406,83 +579,129 @@ async function generateReportPdfUrl(env, s3Key, filename, tzOffset, auth) {
 
 // --- Background Telegram & WhatsApp Dispatcher (Runs 24/7 Even With All Browsers Closed) ---
 
-async function dispatchTelegramAlert(env, eventType, pacsCase, oldStatus, auth) {
-  const rawToken = (env.TG_BOT_TOKEN || "").trim().replace(/^bot/i, "");
-  if (!rawToken) return false;
-  const targets = [env.TG_CHAT_ID, env.TG_CHANNEL_ID].map((x) => (x || "").trim()).filter(Boolean);
-  if (targets.length === 0) return false;
+async function dispatchTelegramAlert(env, eventType, pacsCase, oldStatus, auth, cfgOverride = null, forceSend = false) {
+  const cfg = cfgOverride || (await resolveEffectiveNotifyConfig(env));
+  if (!forceSend && !cfg.tgEnabled) {
+    return { ok: false, error: "Telegram alerts disabled" };
+  }
+  const rawToken = (cfg.tgBotToken || "").trim().replace(/^bot/i, "");
+  if (!rawToken) return { ok: false, error: "Telegram Bot Token not set" };
 
-  const viewerUrl = await generateViewerUrl(env, pacsCase.studyInstanceUID, pacsCase.caseId, pacsCase.patientName, auth);
+  const targetEntries = [];
+  if (cfg.tgChatId) {
+    targetEntries.push({ chatId: cfg.tgChatId, threadId: cfg.tgThreadId });
+  }
+  if ((forceSend || cfg.tgChannelEnabled) && cfg.tgChannelId && cfg.tgChannelId !== cfg.tgChatId) {
+    targetEntries.push({ chatId: cfg.tgChannelId, threadId: "" });
+  }
+  if (targetEntries.length === 0) return { ok: false, error: "No Telegram Chat ID or Channel ID configured" };
+
+  const viewerUrl = pacsCase.isTest
+    ? "https://prabhakarkorra.github.io/pacs-notifier-web/"
+    : await generateViewerUrl(env, pacsCase.studyInstanceUID, pacsCase.caseId, pacsCase.patientName, auth);
   const isDone = ["COMPLETED", "REVIEWED"].includes(pacsCase.status);
-  const pdfUrl = isDone && pacsCase.reportS3Key
-    ? await generateReportPdfUrl(env, pacsCase.reportS3Key, `${pacsCase.patientName}_${pacsCase.patientId}`, env.TIMEZONE_OFFSET_MINUTES || "-330", auth)
-    : null;
+  const pdfUrl =
+    !pacsCase.isTest && isDone && pacsCase.reportS3Key
+      ? await generateReportPdfUrl(env, pacsCase.reportS3Key, `${pacsCase.patientName}_${pacsCase.patientId}`, env.TIMEZONE_OFFSET_MINUTES || "-330", auth)
+      : null;
 
   const badge = pacsCase.isUrgent || pacsCase.status === "CRITICAL" ? "🚨 <b>STAT / URGENT</b>\n" : "";
-  const heading =
-    eventType === "NEW"
-      ? `🆕 <b>NEW PACS STUDY (${sanitizeHtml(pacsCase.status)})</b>`
-      : `🔄 <b>STATUS UPDATE: ${sanitizeHtml(oldStatus)} ➔ ${sanitizeHtml(pacsCase.status)}</b>`;
+  const heading = pacsCase.isTest
+    ? "✅ <b>RAD-EZE PACS TEST ALERT (TELEGRAM LIVE)</b>"
+    : eventType === "NEW"
+    ? `🆕 <b>NEW PACS STUDY (${sanitizeHtml(pacsCase.status)})</b>`
+    : `🔄 <b>STATUS UPDATE: ${sanitizeHtml(oldStatus)} ➔ ${sanitizeHtml(pacsCase.status)}</b>`;
 
   const lines = [
     badge + heading,
     `👤 <b>Patient:</b> ${sanitizeHtml(pacsCase.patientName)} (<code>${sanitizeHtml(pacsCase.patientId)}</code>)`,
-    `🔬 <b>Modality:</b> ${sanitizeHtml(pacsCase.modality)} • ${pacsCase.numberOfSeries} Ser / ${pacsCase.numberOfInstances} Img`,
+    `🔬 <b>Modality:</b> ${sanitizeHtml(pacsCase.modality)} • ${pacsCase.numberOfSeries || 1} Ser / ${pacsCase.numberOfInstances || 1} Img`,
     `📋 <b>Study:</b> ${sanitizeHtml(pacsCase.studyDescription)}`,
     `🏥 <b>Center:</b> ${sanitizeHtml(pacsCase.institutionName)}`,
     pacsCase.doctorName ? `🩺 <b>Doctor:</b> ${sanitizeHtml(pacsCase.doctorName)}` : "",
     "",
-    `🔗 <a href="${viewerUrl}">Click to View Study (DICOM Viewer)</a>`,
+    `🔗 <a href="${viewerUrl}">${pacsCase.isTest ? "Open RadEze PACS Web App" : "Click to View Study (DICOM Viewer)"}</a>`,
     pdfUrl ? `📄 <a href="${pdfUrl}">Click to Report / Download PDF</a>` : "",
   ].filter(Boolean);
 
-  const buttons = [[{ text: "🔬 Click to View", url: viewerUrl }]];
+  const buttons = [[{ text: pacsCase.isTest ? "🌐 Open Web App" : "🔬 Click to View", url: viewerUrl }]];
   if (pdfUrl) buttons[0].push({ text: "📄 Click to Report", url: pdfUrl });
 
-  let okAny = false;
-  for (const chatId of targets) {
+  let okCount = 0;
+  let lastError = "";
+  for (const target of targetEntries) {
+    const payload = {
+      chat_id: target.chatId,
+      text: lines.join("\n"),
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+      reply_markup: { inline_keyboard: buttons },
+    };
+    if (target.threadId && /^\d+$/.test(target.threadId)) {
+      payload.message_thread_id = Number(target.threadId);
+    }
     const res = await fetchWithTimeout(`https://api.telegram.org/bot${rawToken}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: lines.join("\n"),
-        parse_mode: "HTML",
-        disable_web_page_preview: true,
-        reply_markup: { inline_keyboard: buttons },
-      }),
-    }).catch(() => null);
-    if (res && res.ok) okAny = true;
+      body: JSON.stringify(payload),
+    }).catch((err) => ({ ok: false, status: 0, text: async () => err?.message || "Network error" }));
+    if (res && res.ok) {
+      okCount++;
+    } else {
+      const errBody = res ? await res.text().catch(() => "") : "Fetch failed";
+      lastError = `HTTP ${res?.status || 0}: ${errBody.slice(0, 140)}`;
+    }
   }
-  return okAny;
+  return okCount > 0
+    ? { ok: true, detail: `Sent to ${okCount}/${targetEntries.length} Telegram target(s)` }
+    : { ok: false, error: lastError || "Telegram delivery failed" };
 }
 
-async function dispatchWhatsAppAlert(env, eventType, pacsCase, oldStatus) {
-  const apiUrl = (env.WA_API_URL || "").trim();
-  const recipients = (env.WA_RECIPIENTS || "").split(",").map((s) => s.trim()).filter(Boolean);
-  if (!apiUrl || !apiUrl.startsWith("https://") || recipients.length === 0) return false;
+async function dispatchWhatsAppAlert(env, eventType, pacsCase, oldStatus, cfgOverride = null, forceSend = false) {
+  const cfg = cfgOverride || (await resolveEffectiveNotifyConfig(env));
+  if (!forceSend && !cfg.waEnabled) {
+    return { ok: false, error: "WhatsApp alerts disabled" };
+  }
+  const apiUrl = (cfg.waApiUrl || "").trim();
+  const recipients = (cfg.waRecipients || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!apiUrl || !isPublicHttpsWebhookUrl(apiUrl)) {
+    return { ok: false, error: "WhatsApp API URL must be a valid public https:// endpoint" };
+  }
+  if (recipients.length === 0) {
+    return { ok: false, error: "No WhatsApp recipients configured" };
+  }
 
   const text =
-    `${pacsCase.isUrgent ? "🚨 STAT " : ""}${eventType === "NEW" ? "NEW STUDY" : `${oldStatus} -> ${pacsCase.status}`}\n` +
+    `${pacsCase.isUrgent ? "🚨 STAT " : ""}${
+      pacsCase.isTest ? "✅ RAD-EZE PACS TEST ALERT" : eventType === "NEW" ? "🆕 NEW STUDY" : `🔄 ${oldStatus} -> ${pacsCase.status}`
+    }\n` +
     `Patient: ${pacsCase.patientName} (${pacsCase.patientId})\n` +
     `Modality: ${pacsCase.modality} | ${pacsCase.studyDescription}\n` +
     `Center: ${pacsCase.institutionName}`;
 
   const headers = { "Content-Type": "application/json" };
-  if (env.WA_API_TOKEN) {
-    headers.Authorization = env.WA_API_TOKEN.startsWith("Bearer ") ? env.WA_API_TOKEN : `Bearer ${env.WA_API_TOKEN}`;
+  if (cfg.waApiToken) {
+    headers.Authorization = cfg.waApiToken.startsWith("Bearer ") ? cfg.waApiToken : `Bearer ${cfg.waApiToken}`;
   }
 
-  let anyOk = false;
+  let okCount = 0;
+  let lastError = "";
   for (const to of recipients) {
     const r = await fetchWithTimeout(apiUrl, {
       method: "POST",
       headers,
       body: JSON.stringify({ to, type: "text", text: { body: text } }),
-    }).catch(() => null);
-    if (r && r.ok) anyOk = true;
+    }).catch((err) => ({ ok: false, status: 0, text: async () => err?.message || "Network error" }));
+    if (r && r.ok) {
+      okCount++;
+    } else {
+      const errBody = r ? await r.text().catch(() => "") : "Fetch failed";
+      lastError = `HTTP ${r?.status || 0}: ${errBody.slice(0, 140)}`;
+    }
   }
-  return anyOk;
+  return okCount > 0
+    ? { ok: true, detail: `Sent to ${okCount}/${recipients.length} WhatsApp recipient(s)` }
+    : { ok: false, error: lastError || "WhatsApp API delivery failed" };
 }
 
 function getDateWindowStrings(daysBack = 1) {
@@ -497,7 +716,8 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       (async () => {
-        if (!env.RADEZE_EMAIL || !env.RADEZE_PASSWORD) return;
+        const cfg = await resolveEffectiveNotifyConfig(env);
+        if (!cfg.cronNotifyEnabled || !cfg.radezeEmail || !cfg.radezePassword) return;
         const { startDate, endDate } = getDateWindowStrings(Number(env.DEFAULT_SYNC_DAYS || 1));
         const { cases, user } = await fetchFullWorklistNormalized(env, startDate, endDate, env.TIMEZONE_OFFSET_MINUTES || "-330");
 
@@ -509,12 +729,13 @@ export default {
           nextMap[c.studyInstanceUID] = c.status;
           if (!prevMap) continue; // Baseline sync without flooding old cases
           const oldStatus = prevMap[c.studyInstanceUID];
-          if (!oldStatus) {
-            await dispatchTelegramAlert(env, "NEW", c, null, user);
-            await dispatchWhatsAppAlert(env, "NEW", c, null);
-          } else if (oldStatus !== c.status) {
-            await dispatchTelegramAlert(env, "STATUS", c, oldStatus, user);
-            await dispatchWhatsAppAlert(env, "STATUS", c, oldStatus);
+          const allowedStatus = cfg.notifyStatuses.includes(c.status);
+          if (!oldStatus && allowedStatus) {
+            await dispatchTelegramAlert(env, "NEW", c, null, user, cfg);
+            await dispatchWhatsAppAlert(env, "NEW", c, null, cfg);
+          } else if (oldStatus && oldStatus !== c.status && allowedStatus) {
+            await dispatchTelegramAlert(env, "STATUS", c, oldStatus, user, cfg);
+            await dispatchWhatsAppAlert(env, "STATUS", c, oldStatus, cfg);
           }
         }
 
@@ -550,22 +771,38 @@ export default {
         const password = String(body.password || "");
         const passcode = String(body.passcode || "");
 
-        // Option 1: Configured Clinic Passcode login (uses Worker Secrets automatically)
+        // Option 1: Configured Clinic Passcode login (uses Worker Secrets automatically, non-admin viewer role)
         if (env.WORKER_PASSCODE && passcode) {
           const okPass = await timingSafeStringEqual(passcode, env.WORKER_PASSCODE);
           if (!okPass) return jsonResponse({ error: "Invalid access passcode" }, 401, origin, env);
           const auth = await getValidRadezeAuth(env, false);
-          const sessionToken = await signSessionToken({ email: auth.email, userId: auth.userId, exp: Date.now() + SESSION_TTL_MS }, sessionSecret);
-          return jsonResponse({ sessionToken, user: { email: auth.email, userName: auth.userName, userRole: auth.userRole, companyId: auth.companyId } }, 200, origin, env);
+          const sessionToken = await signSessionToken(
+            { email: auth.email, userId: auth.userId, isAdmin: false, exp: Date.now() + SESSION_TTL_MS },
+            sessionSecret
+          );
+          return jsonResponse(
+            { sessionToken, user: { email: auth.email, userName: auth.userName, userRole: auth.userRole, companyId: auth.companyId, isAdmin: false } },
+            200,
+            origin,
+            env
+          );
         }
 
-        // Option 2: Standard RadEze email + password authentication (also verifies against RadEze live)
+        // Option 2: Standard RadEze email + password authentication (also verifies against RadEze live -> grants Admin role)
         if (!email || !password) {
           return jsonResponse({ error: "Email and password required" }, 400, origin, env);
         }
         const auth = await performRadezeLogin(env, email, password);
-        const sessionToken = await signSessionToken({ email: auth.email, userId: auth.userId, exp: Date.now() + SESSION_TTL_MS }, sessionSecret);
-        return jsonResponse({ sessionToken, user: { email: auth.email, userName: auth.userName, userRole: auth.userRole, companyId: auth.companyId } }, 200, origin, env);
+        const sessionToken = await signSessionToken(
+          { email: auth.email, userId: auth.userId, isAdmin: true, exp: Date.now() + SESSION_TTL_MS },
+          sessionSecret
+        );
+        return jsonResponse(
+          { sessionToken, user: { email: auth.email, userName: auth.userName, userRole: auth.userRole, companyId: auth.companyId, isAdmin: true } },
+          200,
+          origin,
+          env
+        );
       } catch (e) {
         return jsonResponse({ error: e?.message || "Authentication failed" }, 401, origin, env);
       }
@@ -627,6 +864,7 @@ export default {
 
       if (url.pathname === "/api/share" && request.method === "POST") {
         const body = await request.json().catch(() => ({}));
+        const cfg = await resolveEffectiveNotifyConfig(env);
         const auth = await getValidRadezeAuth(env, false);
         const pacsCase = body.pacsCase || {};
         const channels = Array.isArray(body.channels) ? body.channels : [];
@@ -639,8 +877,8 @@ export default {
 
         const results = [];
         if (channels.includes("TELEGRAM")) {
-          const botToken = (env.TG_BOT_TOKEN || "").trim().replace(/^bot/i, "");
-          const target = String(body.telegramChatId || env.TG_CHAT_ID || "").trim();
+          const botToken = (cfg.tgBotToken || "").trim().replace(/^bot/i, "");
+          const target = String(body.telegramChatId || cfg.tgChatId || cfg.tgChannelId || "").trim();
           if (botToken && target) {
             const msg = [
               "<b>SCANTRIX TEAM</b>",
@@ -653,30 +891,137 @@ export default {
             const row = [];
             if (viewerUrl) row.push({ text: "🔬 Click to View", url: viewerUrl });
             if (pdfUrl) row.push({ text: "📄 Click to Report", url: pdfUrl });
+            const payload = {
+              chat_id: target,
+              text: msg,
+              parse_mode: "HTML",
+              disable_web_page_preview: true,
+              reply_markup: row.length ? { inline_keyboard: [row] } : undefined,
+            };
+            if (!body.telegramChatId && target === cfg.tgChatId && cfg.tgThreadId && /^\d+$/.test(cfg.tgThreadId)) {
+              payload.message_thread_id = Number(cfg.tgThreadId);
+            }
             const r = await fetchWithTimeout(`https://api.telegram.org/bot${botToken}/sendMessage`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ chat_id: target, text: msg, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: row.length ? { inline_keyboard: [row] } : undefined }),
+              body: JSON.stringify(payload),
             });
             results.push(r.ok ? "Telegram sent" : `Telegram HTTP ${r.status}`);
           } else {
-            results.push("Telegram secret/target not configured in Worker");
+            results.push("Telegram bot token or target chat not configured");
           }
+        }
+        if (channels.includes("WHATSAPP_API")) {
+          const waRes = await dispatchWhatsAppAlert(env, "SHARE", pacsCase, pacsCase.status, cfg, true);
+          results.push(waRes.ok ? waRes.detail : `WhatsApp: ${waRes.error}`);
         }
         return jsonResponse({ ok: true, results, viewerUrl, pdfUrl }, 200, origin, env);
       }
 
       if (url.pathname === "/api/server-prefs" && request.method === "GET") {
+        const cfg = await resolveEffectiveNotifyConfig(env);
         const saved = env.PACS_KV ? await env.PACS_KV.get(KV_SETTINGS_KEY) : null;
-        return jsonResponse({ prefs: saved ? JSON.parse(saved) : {} }, 200, origin, env);
+        const localPrefs = saved ? JSON.parse(saved) : {};
+        return jsonResponse(buildPublicServerConfig(cfg, Boolean(sessionPayload.isAdmin), localPrefs), 200, origin, env);
       }
 
       if (url.pathname === "/api/server-prefs" && request.method === "POST") {
+        if (!sessionPayload.isAdmin) {
+          return jsonResponse({ error: "Admin RadEze email/password login required to edit notification secrets" }, 403, origin, env);
+        }
         const body = await request.json().catch(() => ({}));
-        if (env.PACS_KV) {
+        const vault = await loadRawVault(env);
+
+        if (body.waApiUrl !== undefined) {
+          const nextUrl = String(body.waApiUrl || "").trim();
+          if (nextUrl && !isPublicHttpsWebhookUrl(nextUrl)) {
+            return jsonResponse({ error: "WhatsApp API URL must be a valid public https:// webhook URL (private IPs/localhost blocked)" }, 400, origin, env);
+          }
+          vault.waApiUrl = nextUrl;
+        }
+        if (typeof body.cronNotifyEnabled === "boolean") vault.cronNotifyEnabled = body.cronNotifyEnabled;
+        if (typeof body.tgEnabled === "boolean") vault.tgEnabled = body.tgEnabled;
+        if (typeof body.tgChannelEnabled === "boolean") vault.tgChannelEnabled = body.tgChannelEnabled;
+        if (typeof body.waEnabled === "boolean") vault.waEnabled = body.waEnabled;
+        if (body.tgChatId !== undefined) vault.tgChatId = String(body.tgChatId || "").trim();
+        if (body.tgThreadId !== undefined) vault.tgThreadId = String(body.tgThreadId || "").trim();
+        if (body.tgChannelId !== undefined) vault.tgChannelId = String(body.tgChannelId || "").trim();
+        if (body.waRecipients !== undefined) vault.waRecipients = String(body.waRecipients || "").trim();
+        if (body.radezeEmail !== undefined) vault.radezeEmail = String(body.radezeEmail || "").trim();
+        if (Array.isArray(body.notifyStatuses)) {
+          vault.notifyStatuses = body.notifyStatuses.map((s) => String(s)).filter(Boolean);
+        }
+
+        // Write-only secret updates: blank string preserves existing encrypted/env secret
+        if (body.clearTgBotToken) {
+          delete vault.tgBotToken;
+        } else if (typeof body.tgBotToken === "string" && body.tgBotToken.trim() && !body.tgBotToken.includes("••••")) {
+          vault.tgBotToken = body.tgBotToken.trim().replace(/^bot/i, "");
+        }
+
+        if (body.clearWaApiToken) {
+          delete vault.waApiToken;
+        } else if (typeof body.waApiToken === "string" && body.waApiToken.trim() && !body.waApiToken.includes("••••")) {
+          vault.waApiToken = body.waApiToken.trim();
+        }
+
+        if (body.clearRadezePassword) {
+          delete vault.radezePassword;
+        } else if (typeof body.radezePassword === "string" && body.radezePassword.trim() && !body.radezePassword.includes("••••")) {
+          vault.radezePassword = body.radezePassword;
+        }
+
+        await saveRawVault(env, vault);
+
+        if (env.PACS_KV && body.prefs !== undefined) {
           await env.PACS_KV.put(KV_SETTINGS_KEY, JSON.stringify(body.prefs || {}));
         }
-        return jsonResponse({ ok: true }, 200, origin, env);
+
+        const updatedCfg = await resolveEffectiveNotifyConfig(env);
+        const saved = env.PACS_KV ? await env.PACS_KV.get(KV_SETTINGS_KEY) : null;
+        return jsonResponse(
+          { ok: true, ...buildPublicServerConfig(updatedCfg, true, saved ? JSON.parse(saved) : {}) },
+          200,
+          origin,
+          env
+        );
+      }
+
+      if (url.pathname === "/api/test-notification" && request.method === "POST") {
+        if (!sessionPayload.isAdmin) {
+          return jsonResponse({ error: "Admin RadEze email/password login required to dispatch test alerts" }, 403, origin, env);
+        }
+        const body = await request.json().catch(() => ({}));
+        const channel = String(body.channel || "TELEGRAM").toUpperCase();
+        const cfg = await resolveEffectiveNotifyConfig(env);
+        const overrideTarget = String(body.target || "").trim();
+        const effectiveCfg = overrideTarget
+          ? channel === "TELEGRAM"
+            ? { ...cfg, tgChatId: overrideTarget }
+            : { ...cfg, waRecipients: overrideTarget }
+          : cfg;
+
+        const testCase = {
+          isTest: true,
+          studyInstanceUID: "TEST-UID-001",
+          caseId: "TEST-001",
+          patientName: "SCANTRIX TEST STUDY",
+          patientId: "TEST-001",
+          modality: "CT",
+          studyDescription: "Test Alert — RadEze PACS Cloud Notifier",
+          institutionName: "RadEze Web Cloud (24/7 Worker)",
+          status: "UNASSIGNED",
+          numberOfSeries: 2,
+          numberOfInstances: 120,
+          isUrgent: false,
+        };
+
+        const result =
+          channel === "WHATSAPP"
+            ? await dispatchWhatsAppAlert(env, "TEST", testCase, null, effectiveCfg, true)
+            : await dispatchTelegramAlert(env, "TEST", testCase, null, null, effectiveCfg, true);
+
+        return jsonResponse(result, result.ok ? 200 : 400, origin, env);
       }
 
       return jsonResponse({ error: "Not found" }, 404, origin, env);

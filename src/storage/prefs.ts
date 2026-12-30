@@ -63,6 +63,7 @@ export interface StoredSession {
   userName: string;
   userRole: string;
   companyId: string;
+  isAdmin?: boolean;
 }
 
 export function loadSession(): StoredSession | null {

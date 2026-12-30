@@ -49,6 +49,7 @@ export const LoginModal: React.FC<Props> = ({ initialWorkerUrl, onSuccess }) => 
           userName: res.user.userName,
           userRole: res.user.userRole,
           companyId: res.user.companyId,
+          isAdmin: Boolean(res.user.isAdmin),
         },
         remember
       );

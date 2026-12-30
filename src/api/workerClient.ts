@@ -1,4 +1,4 @@
-import { PacsCase, STATUS_LABEL_MAP } from "../types";
+import { CaseStatus, PacsCase, STATUS_LABEL_MAP } from "../types";
 
 export function normalizeWorkerBase(rawUrl: string): string {
   const clean = rawUrl.trim().replace(/\/+$/, "");
@@ -21,7 +21,7 @@ export async function loginViaWorker(
   payload: { email?: string; password?: string; passcode?: string }
 ): Promise<{
   sessionToken: string;
-  user: { email: string; userName: string; userRole: string; companyId: string };
+  user: { email: string; userName: string; userRole: string; companyId: string; isAdmin?: boolean };
 }> {
   const base = normalizeWorkerBase(workerUrl);
   const res = await fetch(`${base}/api/login`, {
@@ -139,6 +139,105 @@ export async function shareToTelegramViaWorker(
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data?.error || `Share failed (HTTP ${res.status})`);
+  return data;
+}
+
+export interface ServerNotifyConfigPublic {
+  isAdmin: boolean;
+  cronNotifyEnabled: boolean;
+  radezeAutoLoginSet?: boolean;
+  radezeEmail?: string;
+  radezePasswordSet?: boolean;
+  radezePasswordMask?: string;
+  radezeCredSource?: string;
+  tgEnabled: boolean;
+  tgChannelEnabled?: boolean;
+  tgBotTokenSet?: boolean;
+  tgBotTokenMask?: string;
+  tgBotTokenSource?: string;
+  tgChatId?: string;
+  tgThreadId?: string;
+  tgChannelId?: string;
+  waEnabled: boolean;
+  waApiUrl?: string;
+  waApiTokenSet?: boolean;
+  waApiTokenMask?: string;
+  waApiTokenSource?: string;
+  waRecipients?: string;
+  notifyStatuses: CaseStatus[];
+}
+
+export interface SaveServerNotifyPayload {
+  cronNotifyEnabled?: boolean;
+  tgEnabled?: boolean;
+  tgChannelEnabled?: boolean;
+  tgBotToken?: string;
+  clearTgBotToken?: boolean;
+  tgChatId?: string;
+  tgThreadId?: string;
+  tgChannelId?: string;
+  waEnabled?: boolean;
+  waApiUrl?: string;
+  waApiToken?: string;
+  clearWaApiToken?: boolean;
+  waRecipients?: string;
+  radezeEmail?: string;
+  radezePassword?: string;
+  clearRadezePassword?: boolean;
+  notifyStatuses?: CaseStatus[];
+}
+
+export async function fetchServerNotifyConfig(
+  workerUrl: string,
+  sessionToken: string
+): Promise<ServerNotifyConfigPublic> {
+  const base = normalizeWorkerBase(workerUrl);
+  const res = await fetch(`${base}/api/server-prefs`, {
+    headers: { "X-Pacs-Session": sessionToken },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error || `Failed to load cloud vault config (HTTP ${res.status})`);
+  return data as ServerNotifyConfigPublic;
+}
+
+export async function saveServerNotifyConfig(
+  workerUrl: string,
+  sessionToken: string,
+  payload: SaveServerNotifyPayload
+): Promise<ServerNotifyConfigPublic & { ok: boolean }> {
+  const base = normalizeWorkerBase(workerUrl);
+  const res = await fetch(`${base}/api/server-prefs`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Pacs-Session": sessionToken,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error || `Failed to save encrypted vault (HTTP ${res.status})`);
+  return data;
+}
+
+export async function sendTestAlertViaWorker(
+  workerUrl: string,
+  sessionToken: string,
+  channel: "TELEGRAM" | "WHATSAPP",
+  target?: string
+): Promise<{ ok: boolean; detail?: string; error?: string }> {
+  const base = normalizeWorkerBase(workerUrl);
+  const res = await fetch(`${base}/api/test-notification`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Pacs-Session": sessionToken,
+    },
+    body: JSON.stringify({ channel, target }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Test notification failed (HTTP ${res.status})`);
+  }
   return data;
 }
 
